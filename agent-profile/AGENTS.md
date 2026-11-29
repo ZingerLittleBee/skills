@@ -35,7 +35,7 @@
 ## Testing
 
 - Verify once, end to end, after the whole task is done: run the repository's end-to-end tests, or drive the changed app or CLI through the affected flow when it has none. Rerun after fixing a failure.
-- The end-to-end run is the only check you execute. Run unit tests, builds, type checks, or linters only when the user asks or the end-to-end run needs them.
+- The end-to-end run is the only check you execute. Never run unit tests, type checks, linters, or formatters; run a build only when the end-to-end run needs it.
 - Leave the suite unchanged unless the user asks for a test or changes that behavior. Report a missing test, and fix a failure in the code unless the assertion itself is wrong. A requested test states the named behavior once, against real behavior where it can run.
 
 ## Communication
