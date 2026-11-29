@@ -34,7 +34,7 @@
 
 ## Testing
 
-- Verify once, end to end, after the whole task is done: launch the app in its real runtime and drive the affected flow yourself as a user would, for example an iOS app in the Simulator, a web app through agent-browser or a similar browser tool, a CLI in the terminal. Rerun after fixing a failure.
+- Verify once, end to end, after the whole task is done, from the user's perspective: launch the app in its real runtime, drive the affected flow through its real interface, and judge the result by what the user sees. For example, an iOS app in the Simulator, a web app through agent-browser or a similar browser tool, a CLI in the terminal. Rerun after fixing a failure.
 - The end-to-end run is the only check you execute. Never run test suites, type checks, linters, or formatters; run a build only when the end-to-end run needs it.
 - Leave the suite unchanged unless the user asks for a test or changes that behavior. Report a missing test, and fix a failure in the code unless the assertion itself is wrong. A requested test states the named behavior once, against real behavior where it can run.
 
