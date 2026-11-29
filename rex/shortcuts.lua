@@ -481,10 +481,10 @@ local function remove_worktree(target, expected, run_command)
 
   local changes = run_command({
     "git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal",
-    "--ignored=matching", "--ignore-submodules=none",
+    "--ignore-submodules=none",
   }, 60, window_id, "Checking worktree…")
   if changes ~= "" then
-    error("This worktree has modified, untracked, or ignored files. Review them before removing it.", 0)
+    error("This worktree has modified or untracked files. Review them before removing it.", 0)
   end
 
   check_worktree_target(target, expected)
