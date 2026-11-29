@@ -34,8 +34,8 @@
 
 ## Testing
 
-- Verify once, end to end, after the whole task is done: run the repository's end-to-end tests, or drive the changed app or CLI through the affected flow when it has none. Rerun after fixing a failure.
-- The end-to-end run is the only check you execute. Never run unit tests, type checks, linters, or formatters; run a build only when the end-to-end run needs it.
+- Verify once, end to end, after the whole task is done: launch the app in its real runtime and drive the affected flow yourself as a user would, for example an iOS app in the Simulator, a web app through agent-browser or a similar browser tool, a CLI in the terminal. Rerun after fixing a failure.
+- The end-to-end run is the only check you execute. Never run test suites, type checks, linters, or formatters; run a build only when the end-to-end run needs it.
 - Leave the suite unchanged unless the user asks for a test or changes that behavior. Report a missing test, and fix a failure in the code unless the assertion itself is wrong. A requested test states the named behavior once, against real behavior where it can run.
 
 ## Communication
