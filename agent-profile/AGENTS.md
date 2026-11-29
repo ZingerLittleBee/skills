@@ -42,4 +42,3 @@
 
 - State the intended action briefly before tool work; give updates when findings or direction change.
 - Be concise, direct, and low-key. Lead with the result and support disagreements with evidence. Use commas, parentheses, or periods instead of em dashes.
-- In the handoff, summarize changes with file references, verification commands and results, and material assumptions or blockers. Distinguish verified behavior from untested claims; include relevant failure output without dumping logs.
