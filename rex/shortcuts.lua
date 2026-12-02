@@ -112,11 +112,12 @@ local function run_command(argv, timeout, window_id, title)
   return result.stdout
 end
 
-local function terminal_directory(block_id)
+local function terminal_directory(block_id, server, session_id)
   if not block_id then
     return nil
   end
-  local result = rex.block.call("com.superlogical.terminal", "pwd", { block_id = block_id })
+  local target = { block_id = block_id, session_id = session_id }
+  local result = server.block.call("com.superlogical.terminal", "pwd", target)
   local path = result and result.pwd and result.pwd:match("^file://[^/]*(/.*)$")
   if path then
     return (path:gsub("%%(%x%x)", function(hex)
@@ -124,7 +125,7 @@ local function terminal_directory(block_id)
     end))
   end
 
-  local process = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+  local process = server.block.call("com.superlogical.terminal", "process", target)
   local foreground = process and process.foreground
   local cwd = foreground and foreground.cwd
   if cwd and cwd:sub(1, 1) == "/" and foreground.name ~= "ssh" and foreground.name ~= "mosh-client" then
@@ -132,14 +133,14 @@ local function terminal_directory(block_id)
   end
 end
 
-local function active_terminal_directory()
-  local session = rex.session.view()
+local function active_terminal_directory(server, session_id)
+  local session = server.session.view{ session_id = session_id }
   if not session or not session.windows then
     return nil
   end
   for _, window in ipairs(session.windows) do
     if window.window_id == session.active_window_id then
-      return terminal_directory(window.focused_block_id)
+      return terminal_directory(window.focused_block_id, server, session_id)
     end
   end
 end
@@ -153,18 +154,22 @@ local function git_directory(directory)
   end
 end
 
-local function suggested_worktree_branch(repo, repo_worktrees)
+local function random_worktree_branch()
   local adjectives = { "brave", "calm", "clear", "green", "lucky", "quiet", "rapid", "silver" }
   local nouns = { "river", "cloud", "field", "forest", "harbor", "meadow", "stone", "valley" }
+  local seed = math.random(0, 0xffff)
+  local adjective = adjectives[seed % #adjectives + 1]
+  local noun = nouns[math.floor(seed / #adjectives) % #nouns + 1]
+  return string.format("%s-%s-%04x", adjective, noun, seed)
+end
+
+local function suggested_worktree_branch(repo, repo_worktrees)
   local refs = "\n" .. run_command({
     "git", "-C", repo, "for-each-ref", "--format=%(refname)", "refs/heads",
   })
 
   for _ = 1, 20 do
-    local seed = math.random(0, 0xffff)
-    local adjective = adjectives[seed % #adjectives + 1]
-    local noun = nouns[math.floor(seed / #adjectives) % #nouns + 1]
-    local branch = string.format("%s-%s-%04x", adjective, noun, seed)
+    local branch = random_worktree_branch()
     local ref = "\nrefs/heads/" .. branch
     if not refs:find(ref .. "\n", 1, true) and not refs:find(ref .. "/", 1, true) then
       local path = repo_worktrees .. "/" .. branch
@@ -181,22 +186,72 @@ local function suggested_worktree_branch(repo, repo_worktrees)
   error("Could not find an available worktree branch name.")
 end
 
+local function open_worktree_tab(ctx, branch, options)
+  return rex.call("session.new_window", {
+    session_id = ctx.session_id,
+    window_label = #branch <= 128 and branch or nil,
+    focus = true,
+    layout = rex.layout.block{
+      flavor = "com.superlogical.terminal.shell",
+      options = options,
+    },
+  })
+end
+
+local remote_worktree_command = [=[
+set -e
+repo=$1
+branch=$2
+base=$3
+
+case "$repo" in
+  '~/'*) repo="$HOME/${repo#\~/}" ;;
+esac
+
+git check-ref-format "refs/heads/$branch" || {
+  printf '%s\n' 'Enter a valid new Git branch name.' >&2
+  exit 1
+}
+if ! IFS= read -r -d '' main < <(git -C "$repo" worktree list --porcelain -z); then
+  printf '%s\n' 'Could not find a Git repository in the focused directory.' >&2
+  exit 1
+fi
+main=${main#worktree }
+repo_name=${main##*/}
+if [[ -z "$repo_name" ]]; then
+  printf '%s\n' 'Git did not report the main worktree.' >&2
+  exit 1
+fi
+repo_worktrees="$HOME/Documents/worktree/$repo_name"
+directory="$repo_worktrees/$branch"
+commit=$(git -C "$repo" rev-parse --verify --end-of-options "$base^{commit}")
+mkdir -p -- "$repo_worktrees"
+git -C "$repo" worktree add -b "$branch" -- "$directory" "$commit"
+cd -- "$directory"
+exec "${SHELL:-/bin/sh}" -l
+]=]
+
 rex.action{
   name = "new_worktree_tab",
   title = "New Worktree Tab…",
   category = "Session",
   args = { repo = "string?", branch = "string?", base = "string?" },
   run = function(ctx, args)
-    if ctx.server and ctx.server ~= "" then
-      error("Open the local Rex workspace to create a local worktree.")
-    end
     if not ctx.session_id then
       error("Open a Rex session before creating a worktree tab.")
     end
 
-    local repo = args.repo or git_directory(terminal_directory(ctx.block_id))
+    local remote = ctx.server and ctx.server ~= ""
+    local server = remote and rex.server(ctx.server) or rex
+    local repo = args.repo
+    if not repo and (remote or ctx.block_id) then
+      local directory = ctx.block_id and terminal_directory(ctx.block_id, server, ctx.session_id)
+        or remote and active_terminal_directory(server, ctx.session_id)
+      repo = remote and directory or git_directory(directory)
+    end
     if not repo then
-      local suggested = not ctx.block_id and git_directory(active_terminal_directory()) or nil
+      local suggested = not remote and not ctx.block_id
+        and git_directory(active_terminal_directory(server, ctx.session_id)) or nil
       repo = rex.ui.input{
         title = "Git repository directory",
         placeholder = "~/Documents/project",
@@ -205,28 +260,33 @@ rex.action{
       }
       if repo == nil then return end
     end
-    repo = repo:gsub("^~/", home .. "/")
-    if repo:sub(1, 1) ~= "/" then
+    if repo:sub(1, 1) ~= "/" and repo:sub(1, 2) ~= "~/" then
       error("Enter an absolute repository directory or a path starting with ~/.")
     end
 
-    local worktrees = run_command({ "git", "-C", repo, "worktree", "list", "--porcelain", "-z" })
-    local main_directory = worktrees:match("^worktree ([^%z]+)")
-    local repo_name = main_directory and main_directory:match("([^/]+)/*$")
-    if not repo_name then
-      error("Git did not report the main worktree.")
+    local repo_worktrees
+    if not remote then
+      repo = repo:gsub("^~/", home .. "/")
+      local worktrees = run_command({ "git", "-C", repo, "worktree", "list", "--porcelain", "-z" })
+      local main_directory = worktrees:match("^worktree ([^%z]+)")
+      local repo_name = main_directory and main_directory:match("([^/]+)/*$")
+      if not repo_name then
+        error("Git did not report the main worktree.")
+      end
+      repo_worktrees = worktree_root .. "/" .. repo_name
     end
 
-    local repo_worktrees = worktree_root .. "/" .. repo_name
     local branch = args.branch or rex.ui.input{
       title = "New branch",
-      value = suggested_worktree_branch(repo, repo_worktrees),
+      value = remote and random_worktree_branch() or suggested_worktree_branch(repo, repo_worktrees),
     }
     if branch == nil then return end
     if branch == "" or branch:sub(1, 1) == "-" then
       error("Enter a new Git branch name.")
     end
-    run_command({ "git", "check-ref-format", "refs/heads/" .. branch })
+    if not remote then
+      run_command({ "git", "check-ref-format", "refs/heads/" .. branch })
+    end
 
     local base = args.base or rex.ui.input{
       title = "Start from branch or commit",
@@ -234,6 +294,16 @@ rex.action{
       confirm = "Create worktree",
     }
     if base == nil then return end
+
+    if remote then
+      local tab, err = open_worktree_tab(ctx, branch, {
+        command = { "bash", "-c", remote_worktree_command, "rex-worktree", repo, branch, base },
+        exit = { on_completion = false },
+      })
+      if not tab then error(err) end
+      return tab
+    end
+
     local commit = run_command({
       "git", "-C", repo, "rev-parse", "--verify", "--end-of-options", base .. "^{commit}",
     }):gsub("%s+$", "")
@@ -242,15 +312,7 @@ rex.action{
     run_command({ "/bin/mkdir", "-p", repo_worktrees })
     run_command({ "git", "-C", repo, "worktree", "add", "-b", branch, "--", directory, commit }, 120)
 
-    local tab, err = rex.call("session.new_window", {
-      session_id = ctx.session_id,
-      window_label = #branch <= 128 and branch or nil,
-      focus = true,
-      layout = rex.layout.block{
-        flavor = "com.superlogical.terminal.shell",
-        options = { cwd = directory },
-      },
-    })
+    local tab, err = open_worktree_tab(ctx, branch, { cwd = directory })
     if not tab then
       error("Worktree created at " .. directory .. ". Could not open the Rex tab: " .. err)
     end
