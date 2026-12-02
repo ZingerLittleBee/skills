@@ -329,82 +329,150 @@ rex.action{
 
 rex.bind("ctrl+alt+cmd+n", "new_worktree_tab")
 
+local worktree_removal_source = [=[
+local function worktree_window(server, target)
+  local placement, err = server.session.describe_block(target)
+  if not placement then error(err, 0) end
+  local window_id = placement.block.window_id
+  if not window_id then
+    error("Focus a terminal in a Rex tab before removing its worktree.", 0)
+  end
+  return window_id
+end
+
+local function worktree_target(server, target)
+  local terminal = server.block.call("com.superlogical.terminal", "process", target)
+  local foreground = terminal and terminal.foreground
+  local cwd = foreground and foreground.cwd
+  if not cwd or cwd:sub(1, 1) ~= "/" then
+    error("Could not determine the focused terminal's working directory.", 0)
+  end
+  if foreground.name == "ssh" or foreground.name == "mosh-client" then
+    error("Focus a terminal on the Rex host in a linked Git worktree.", 0)
+  end
+  return { cwd = cwd, pid = foreground.pid, window_id = worktree_window(server, target) }
+end
+
+local function check_worktree_target(target, expected)
+  local current = worktree_target(rex, target)
+  if current.window_id ~= expected.window_id or current.cwd ~= expected.cwd or current.pid ~= expected.pid then
+    error("The terminal changed tabs, processes, or directories. Run the shortcut again from the worktree.", 0)
+  end
+end
+
+local function remove_worktree(target, expected, run_command)
+  local cwd, window_id = expected.cwd, expected.window_id
+  local root = run_command({ "git", "-C", cwd, "rev-parse", "--show-toplevel" }):gsub("\n$", "")
+  if cwd ~= root and cwd:sub(1, #root + 1) ~= root .. "/" then
+    error("The focused terminal is not inside the detected Git worktree.", 0)
+  end
+
+  local worktrees = run_command({ "git", "-C", root, "worktree", "list", "--porcelain", "-z" })
+  local _, entry_start = worktrees:find("\0\0worktree " .. root .. "\0", 1, true)
+  if not entry_start then
+    error("Only linked Git worktrees can be removed. The main checkout is protected.", 0)
+  end
+
+  local entry_end = worktrees:find("\0\0", entry_start, true) or #worktrees
+  local entry = worktrees:sub(entry_start, entry_end)
+  if entry:find("\0detached\0", 1, true) then
+    local refs = run_command({
+      "git", "-C", root, "for-each-ref", "--count=1", "--contains=HEAD", "--format=%(refname)",
+      "refs/heads", "refs/remotes", "refs/tags",
+    })
+    if refs == "" then
+      error("Save the detached HEAD on a branch before removing this worktree.", 0)
+    end
+  end
+
+  local changes = run_command({
+    "git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal",
+    "--ignored=matching", "--ignore-submodules=none",
+  }, 60, window_id, "Checking worktree…")
+  if changes ~= "" then
+    error("This worktree has modified, untracked, or ignored files. Review them before removing it.", 0)
+  end
+
+  check_worktree_target(target, expected)
+  run_command({ "git", "-C", root, "worktree", "remove", "--", root }, 120, window_id, "Removing worktree…")
+
+  local placement = rex.session.describe_block(target)
+  if not placement or placement.block.window_id ~= window_id then
+    error("Worktree removed at " .. root .. ". Its terminal moved or closed, so no tab was closed.", 0)
+  end
+  local closed, close_err = rex.session.close_window{ session_id = target.session_id, window_id = window_id }
+  if not closed then
+    error("Worktree removed at " .. root .. ". Could not close its Rex tab: " .. close_err, 0)
+  end
+  return { removed_worktree = root, closed_window_id = window_id }
+end
+]=]
+
+local worktree_target, remove_worktree = assert(loadstring(
+  worktree_removal_source .. "\nreturn worktree_target, remove_worktree", "=worktree removal"
+))()
+
+local remote_worktree_removal_script = worktree_removal_source .. [=[
+
+local function run_git(argv, timeout, _, title)
+  if title then print(title) end
+  local result, err = rex.exec(argv, { timeout = timeout or 10 })
+  if not result then error(err, 0) end
+  if not result.ok then
+    local detail = result.stderr:gsub("%s+$", "")
+    error(detail ~= "" and detail or "Git command failed.", 0)
+  end
+  return result.stdout
+end
+
+local target = { session_id = rex.session_id, block_id = rex.block_id }
+check_worktree_target(target, rex.args)
+return remove_worktree(target, rex.args, run_git)
+]=]
+
+local remote_rex_command = [=[
+rex_bin=$(command -v rex) || rex_bin="$HOME/.local/bin/rex"
+if [ ! -x "$rex_bin" ]; then
+  rex_bin="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+fi
+if [ ! -x "$rex_bin" ]; then
+  printf '%s\n' 'Could not find the Rex CLI on this host.' >&2
+  exit 1
+fi
+exec "$rex_bin" --autostart=false do -s "$1" -b "$2" -e "$3" --args "$4"
+]=]
+
 rex.action{
   name = "remove_current_worktree",
   title = "Remove Current Git Worktree",
   category = "Session",
   run = function(ctx)
-    if ctx.server and ctx.server ~= "" then
-      error("Open the local Rex workspace to remove a local worktree.")
-    end
-    if not ctx.block_id then
+    if not ctx.session_id or not ctx.block_id then
       error("Focus a terminal pane in a linked Git worktree.")
     end
-
-    local terminal = rex.block.call("com.superlogical.terminal", "process", {})
-    local foreground = terminal and terminal.foreground
-    local cwd = foreground and foreground.cwd
-    if not cwd or cwd:sub(1, 1) ~= "/" then
-      error("Could not determine the focused terminal's working directory.")
+    local target = { session_id = ctx.session_id, block_id = ctx.block_id }
+    if ctx.server and ctx.server ~= "" then
+      local server = rex.server(ctx.server)
+      local expected = worktree_target(server, target)
+      local tab, err = server.session.new_window{
+        session_id = ctx.session_id,
+        window_label = "Remove Worktree",
+        focus = false,
+        layout = rex.layout.block{
+          flavor = "com.superlogical.terminal.shell",
+          options = {
+            command = {
+              "/bin/sh", "-c", remote_rex_command, "rex-worktree",
+              ctx.session_id, ctx.block_id, remote_worktree_removal_script, assert(rex.json.encode(expected)),
+            },
+            exit = { quick_exit_threshold_ms = 240000 },
+          },
+        },
+      }
+      if not tab then error(err) end
+      return tab
     end
-    if foreground.name == "ssh" or foreground.name == "mosh-client" then
-      error("Focus a local terminal pane in a linked Git worktree.")
-    end
-
-    local root = run_command({ "git", "-C", cwd, "rev-parse", "--show-toplevel" }):gsub("\n$", "")
-    if cwd ~= root and cwd:sub(1, #root + 1) ~= root .. "/" then
-      error("The focused terminal is not inside the detected Git worktree.")
-    end
-
-    local worktrees = run_command({ "git", "-C", root, "worktree", "list", "--porcelain", "-z" })
-    local _, entry_start = worktrees:find("\0\0worktree " .. root .. "\0", 1, true)
-    if not entry_start then
-      error("Only linked Git worktrees can be removed. The main checkout is protected.")
-    end
-
-    local entry_end = worktrees:find("\0\0", entry_start, true) or #worktrees
-    local entry = worktrees:sub(entry_start, entry_end)
-    if entry:find("\0detached\0", 1, true) then
-      local refs = run_command({
-        "git", "-C", root, "for-each-ref", "--count=1", "--contains=HEAD", "--format=%(refname)",
-        "refs/heads", "refs/remotes", "refs/tags",
-      })
-      if refs == "" then
-        error("Save the detached HEAD on a branch before removing this worktree.")
-      end
-    end
-
-    local placement, err = rex.session.describe_block{ block_id = ctx.block_id }
-    if not placement then
-      error(err)
-    end
-    local window_id = placement.block.window_id
-    if not window_id then
-      error("Focus a terminal in a Rex tab before removing its worktree.")
-    end
-
-    local changes = run_command({
-      "git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal",
-      "--ignored=matching", "--ignore-submodules=none",
-    }, 60, window_id, "Checking worktree…")
-    if changes ~= "" then
-      error("This worktree has modified, untracked, or ignored files. Review them before removing it.")
-    end
-
-    placement, err = rex.session.describe_block{ block_id = ctx.block_id }
-    if not placement then
-      error(err)
-    end
-    if placement.block.window_id ~= window_id then
-      error("The terminal moved to another Rex tab. Run the shortcut again from that tab.")
-    end
-
-    run_command({ "git", "-C", root, "worktree", "remove", "--", root }, 120, window_id, "Removing worktree…")
-    local closed, close_err = rex.session.close_window{ window_id = window_id }
-    if not closed then
-      error("Worktree removed at " .. root .. ". Could not close its Rex tab: " .. close_err)
-    end
-    return { removed_worktree = root, closed_window_id = window_id }
+    return remove_worktree(target, worktree_target(rex, target), run_command)
   end,
 }
 
