@@ -198,6 +198,105 @@ local function open_worktree_tab(ctx, branch, options)
   })
 end
 
+local zero_client_id = "client:00000000-0000-0000-0000-000000000000"
+
+local function sleep_seconds(seconds)
+  rex.exec({ "/bin/sleep", tostring(seconds) }, { timeout = seconds + 5 })
+end
+
+local function is_app_client(ctx, remote)
+  if ctx.origin == "key" or ctx.origin == "palette" then
+    return true
+  end
+  if remote or not ctx.client_id then
+    return false
+  end
+  local client = rex.call("client.inspect", { client_id = ctx.client_id })
+  return client and client.client and client.client.info and client.client.info.kind == "app"
+end
+
+local function terminal_size(server, session_id, block_id)
+  if not block_id then
+    return nil
+  end
+  return server.block.call("com.superlogical.terminal", "size", {
+    session_id = session_id,
+    block_id = block_id,
+  })
+end
+
+local function terminal_owner(server, session_id, block_id)
+  local size = terminal_size(server, session_id, block_id)
+  local owner = size and size.owner
+  if owner and owner ~= "" and owner ~= zero_client_id then
+    return owner
+  end
+end
+
+local function has_client_size(size, client_id)
+  if not size or not size.desired then
+    return false
+  end
+  for _, entry in ipairs(size.desired) do
+    if entry.client_id == client_id then
+      return true
+    end
+  end
+  return false
+end
+
+local function perform_select_window(server, client_id, ctx, window_id, block_id)
+  for attempt = 1, 5 do
+    sleep_seconds(attempt == 1 and 0.15 or 0.2)
+    local res, err = server.call("client.perform", {
+      client_id = client_id,
+      action = "session.select",
+      origin = ctx.origin or "key",
+      timeout_ms = 2000,
+      args = {
+        session_id = ctx.session_id,
+        window_id = window_id,
+      },
+    })
+    if not res then
+      if err and err:find("refused", 1, true) then
+        return false
+      end
+    elseif not block_id then
+      return true
+    else
+      sleep_seconds(0.1)
+      if has_client_size(terminal_size(server, ctx.session_id, block_id), client_id) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function select_worktree_tab(ctx, server, remote, tab)
+  if not is_app_client(ctx, remote) then
+    return
+  end
+  local block_id = tab.block_ids and tab.block_ids[1]
+  if remote then
+    local target_client = terminal_owner(server, ctx.session_id, block_id)
+      or terminal_owner(server, ctx.session_id, ctx.block_id)
+    if target_client then
+      perform_select_window(server, target_client, ctx, tab.window_id, block_id)
+    end
+    return
+  end
+  if ctx.client_id and perform_select_window(rex, ctx.client_id, ctx, tab.window_id, block_id) then
+    return
+  end
+  sleep_seconds(0.25)
+  rex.client.queue("session.select", {
+    session_id = ctx.session_id,
+    window_id = tab.window_id,
+  })
+end
+
 local remote_worktree_command = [=[
 set -e
 repo=$1
@@ -301,6 +400,7 @@ rex.action{
         exit = { on_completion = false },
       })
       if not tab then error(err) end
+      select_worktree_tab(ctx, server, remote, tab)
       return tab
     end
 
@@ -316,13 +416,7 @@ rex.action{
     if not tab then
       error("Worktree created at " .. directory .. ". Could not open the Rex tab: " .. err)
     end
-    local client = ctx.client_id and rex.call("client.inspect", { client_id = ctx.client_id })
-    if client and client.client.info and client.client.info.kind == "app" then
-      rex.client.queue("session.select", {
-        session_id = ctx.session_id,
-        window_id = tab.window_id,
-      })
-    end
+    select_worktree_tab(ctx, server, remote, tab)
     return tab
   end,
 }
