@@ -30,7 +30,7 @@
 - Local commits are authorized by default. Stage and commit only changes from the current task, one logical unit per commit when practical. Preserve pre-existing uncommitted changes.
 - Commit on the current branch, including the default branch, unless the user or repository says otherwise.
 - Use Conventional Commits, following the repository's existing types and scopes. Keep the subject imperative, lowercase, and under 72 characters; add a body only when the rationale is not obvious from the diff.
-- Never add `Co-Authored-By:` trailers, generation signatures, or tool watermarks.
+- Never add AI or tool attribution (`Co-authored-by:` trailers for AI/agents, generation signatures, or tool watermarks). Human `Co-authored-by:` trailers are allowed when requested or required by repository conventions.
 
 ## Testing
 
